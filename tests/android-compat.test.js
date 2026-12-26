@@ -424,6 +424,36 @@ test("popup starts without windows and mute uses extension audio, not tabs.updat
     assert.doesNotMatch(popupScriptSource, /\bmuted\s*:/);
 });
 
+test("the mouse wheel and fine controls adjust the saved volume by one point", () => {
+    const { elements, runtimeMessages } = createPopupHarness();
+    const slider = elements.get("volume-slider");
+    const wheel = deltaY => {
+        let prevented = false;
+        slider.onwheel({ deltaY, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+    };
+    wheel(-120);
+    assert.equal(Number(slider.value), 101);
+    elements.get("volume-up").onclick();
+    wheel(3);
+    elements.get("volume-down").onclick();
+    wheel(1);
+    elements.get("btn-100").onclick();
+    elements.get("btn-saved-preset").onclick();
+    assert.equal(Number(slider.value), 99);
+
+    slider.onwheel({ deltaY: -1, ctrlKey: true });
+    slider.onwheel({ deltaY: 1, metaKey: true });
+    slider.onwheel({ deltaX: 1, deltaY: 0 });
+    slider.value = "999";
+    wheel(-1);
+    wheel(-1);
+    elements.get("btn-mute").onclick();
+    wheel(1);
+    const writes = runtimeMessages.filter(message => message.action === "setVolumeForTab");
+    assert.deepEqual(writes.map(message => message.data.soundVolume), [101, 102, 101, 100, 99, 100, 99, 1000, 0]);
+});
+
 test("a late volume check can't undo a slider change", () => {
     const { api, elements, refresh } = createPopupHarness();
     const slider = elements.get("volume-slider");
@@ -469,10 +499,16 @@ test("a temporary boost limit preserves the tab volume and preset", () => {
     api.tabs.sendMessage = (tabId, message, respond) => respond({ blocked });
     refresh();
     assert.equal(Number(slider.value), 100);
+    assert.equal(Number(slider.max), 100);
+    assert.equal(elements.get("volume-max").textContent, "100 %");
+    slider.onwheel({ deltaY: -1, preventDefault() {} });
+    elements.get("volume-up").onclick();
     assert.equal(elements.get("boost-msg").style.display, "block");
     blocked = false;
     refresh();
     assert.equal(Number(slider.value), 1000);
+    assert.equal(Number(slider.max), 1000);
+    assert.equal(elements.get("volume-max").textContent, "1000 %");
     assert.equal(elements.get("boost-msg").style.display, "none");
 
     elements.get("btn-100").onclick();
@@ -521,4 +557,83 @@ test("the popup retries a missing content script once per refresh", () => {
     injections.shift()();
     assert.equal(checks, 3);
     assert.equal(injections.length, 0);
+});
+
+test("the popup lists audible tabs across windows within the same privacy mode", () => {
+    const { api, elements, refresh, tabUpdates } = createPopupHarness();
+    const tabs = [
+        { id: 1, windowId: 10, title: "Radio", incognito: false },
+        { id: 2, windowId: 20, title: "Movie", incognito: false },
+        { id: 3, windowId: 30, title: "Private", incognito: true }
+    ];
+    const focused = [];
+    let current = tabs[0];
+    api.windows = {
+        getCurrent(done) { done({ id: current.windowId, incognito: current.incognito }); },
+        update(id, details, done) {
+            if (details.focused) focused.push(id);
+            done();
+        }
+    };
+    api.tabs.query = (query, done) => {
+        if (!query.audible) return done([current]);
+        assert.equal(query.currentWindow, undefined);
+        done(tabs);
+    };
+
+    const list = elements.get("tabs-list");
+    const titles = () => list.children.map(link => link.children[1].textContent);
+    refresh();
+    assert.deepEqual(titles(), ["Movie", "Radio"]);
+    list.children[0].onclick({ preventDefault() {} });
+    assert.equal(tabUpdates[0].tabId, 2);
+    assert.equal(tabUpdates[0].details.active, true);
+    assert.deepEqual(focused, [20]);
+
+    tabs[1].windowId = 10;
+    refresh();
+    list.children[0].onclick({ preventDefault() {} });
+    assert.deepEqual(focused, [20], "a moved tab now in this window needs no focus change");
+
+    current = tabs[2];
+    refresh();
+    assert.deepEqual(titles(), ["Private"]);
+});
+
+test("without the windows API the popup can still switch audible tabs in this window", () => {
+    const { api, elements, refresh, tabUpdates } = createPopupHarness();
+    api.tabs.query = (query, done) => {
+        assert.equal(query.currentWindow, true);
+        done(query.audible ? [{ id: 42, title: "Radio" }] : [{ id: 41 }]);
+    };
+    refresh();
+    elements.get("tabs-list").firstChild.onclick({ preventDefault() {} });
+    assert.equal(tabUpdates[0].tabId, 42);
+    assert.equal(tabUpdates[0].details.active, true);
+});
+
+test("a closed tab is removed without focusing its old window or revealing a private tab", () => {
+    const { api, elements, refresh } = createPopupHarness();
+    api.windows = {
+        getCurrent(done) {
+            api.runtime.lastError = null;
+            done({ id: 1, incognito: false });
+        },
+        update() { assert.fail("the tab closed before activation"); }
+    };
+    const tabs = [
+        { id: 2, windowId: 2, title: "Movie", incognito: false },
+        { id: 3, windowId: 3, title: "Private", incognito: true }
+    ];
+    api.tabs.query = (query, done) => done(query.audible ? tabs : [{ id: 1 }]);
+    api.tabs.update = (id, details, done) => {
+        tabs.shift();
+        api.runtime.lastError = { message: "Invalid tab ID" };
+        done();
+        api.runtime.lastError = null;
+    };
+    refresh();
+    const list = elements.get("tabs-list");
+    list.firstChild.onclick({ preventDefault() {} });
+    assert.equal(list.children.length, 0);
 });

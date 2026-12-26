@@ -14,7 +14,11 @@ open the extension from Firefox's **Add-ons** menu.
 
 The slider works relative to the player's volume. 100% leaves it alone,
 500% gives you 5× gain and 1000% gives you 10×. If the sound distorts,
-turn the slider down. Sites that block Web Audio are limited to 0–100%.
+turn the slider down. Players that restrict audio access are limited to 0–100%.
+
+Use **−** and **+** for 1% steps. On desktop, you can also scroll over the
+slider or use the arrow keys. Select a tab in the audio list to switch to it,
+even if it's in another window. Private and regular windows have separate lists.
 
 ## Claims 
 

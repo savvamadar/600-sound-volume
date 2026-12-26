@@ -235,6 +235,7 @@ function createContentHarness() {
 
     const window = {
         AudioContext: FakeAudioContext,
+        performance: { getEntriesByName: () => [] },
         document
     };
     window.window = window;
@@ -303,7 +304,7 @@ test("the slider scales gain from 0 to 10 without changing the player volume", (
     assert.equal(harness.contexts.length, 0, "default playback should stay native");
 
     const monitor = harness.timers.intervalCallbacks()[0];
-    const steps = Array.from({ length: 101 }, (_, i) => i * 10);
+    const steps = Array.from({ length: 1001 }, (_, i) => i);
     for (const percent of [50, 1000, 0, 1000, ...steps, 1500, 100]) {
         harness.dispatchVolume(percent);
         monitor();
@@ -445,6 +446,99 @@ test("the fallback unmutes when a paused player finishes loading", () => {
     harness.timers.intervalCallbacks()[0]();
     assert.equal(player.volume, 0.6);
     assert.equal(player.muted, false);
+});
+
+test("switching from a URL to a live stream doesn't leave the player silent", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia();
+    harness.install();
+    harness.dispatchVolume(150);
+    player.src = player.currentSrc = "";
+    player.srcObject = {};
+    player.emit("playing");
+    assert.equal(player.creategain.gain.value, 1.5);
+    harness.dispatchVolume(0);
+    assert.equal(player.creategain.gain.value, 0);
+    harness.dispatchVolume(100);
+    harness.timers.intervalCallbacks()[0]();
+    assert.equal(player.creategain.gain.value, 1);
+    assert.equal(player.sourceCreateCount, 1);
+});
+
+test("a new live stream can recover from a failed audio connection", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.7, failSourceCreation: true });
+    player.src = player.currentSrc = "";
+    player.srcObject = {};
+    harness.install();
+    harness.dispatchVolume(0);
+    assert.equal(player.muted, true);
+    assert.equal(harness.boostBlocked(), true);
+    player.failSourceCreation = false;
+    player.srcObject = {};
+    harness.dispatchVolume(101);
+    assert.equal(harness.boostBlocked(), false);
+    assert.equal(player.creategain.gain.value, 1.01);
+    assert.equal(player.muted, false);
+    assert.equal(player.volume, 0.7);
+});
+
+test("a redirect with hidden timing details keeps native audio unless the player uses CORS", () => {
+    const harness = createContentHarness();
+    const src = "https://www.youtube.com/stream";
+    const player = harness.createMedia({ src, crossOrigin: null, volume: 0.8 });
+    const entry = { initiatorType: "audio", redirectStart: 1, redirectEnd: 12, nextHopProtocol: "" };
+    harness.context.window.performance.getEntriesByName = url => url === src ? [entry] : [];
+    harness.install();
+    harness.dispatchVolume(200);
+    assert.equal(harness.boostBlocked(), true);
+    assert.equal(player.volume, 0.8);
+    assert.equal(player.sourceCreateCount, 0);
+    harness.dispatchVolume(50);
+    assert.equal(player.volume, 0.4);
+
+    player.crossOrigin = "anonymous";
+    harness.dispatchVolume(200);
+    assert.equal(player.volume, 0.8);
+    assert.equal(player.creategain.gain.value, 2);
+    assert.equal(harness.boostBlocked(), false);
+
+    player.crossOrigin = null;
+    entry.nextHopProtocol = "h2";
+    assert.equal(harness.boostBlocked(), false);
+});
+
+test("players with media keys stay on native volume without reloading", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.8, crossOrigin: null });
+    player.mediaKeys = {};
+    player.load = player.play = () => assert.fail("the player controls playback");
+    harness.install();
+    harness.timers.runTimeouts();
+    assert.equal(harness.boostBlocked(), true);
+    harness.dispatchVolume(50);
+    assert.equal(player.volume, 0.4);
+    harness.dispatchVolume(1000);
+    assert.equal(player.volume, 0.8);
+    assert.equal(player.src, player.currentSrc);
+    assert.equal(player.crossOrigin, null);
+    assert.equal(harness.contexts.length, 0);
+});
+
+test("a reattached player reconnects even when the new source limits boost", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia();
+    harness.install();
+    harness.dispatchVolume(200);
+    player.isConnected = false;
+    harness.mutationCallback()([{ removedNodes: [player] }]);
+    player.isConnected = true;
+    player.mediaKeys = {};
+    harness.mutationCallback()([{ addedNodes: [player] }]);
+    harness.timers.runTimeouts();
+    assert.equal(player.creategain.connected, true);
+    assert.equal(player.creategain.gain.value, 1);
+    assert.equal(player.sourceCreateCount, 1);
 });
 
 test("switching tracks reuses the gain node", () => {
@@ -658,7 +752,7 @@ test("popup keeps an intrinsic width before Firefox sizes its viewport", () => {
 });
 
 test("release metadata is current and production sources contain no console logging", () => {
-    assert.equal(manifest.version, "1.0.15");
+    assert.equal(manifest.version, "1.0.16");
     for (const source of [contentScriptSource, backgroundScriptSource, popupScriptSource]) {
         assert.doesNotMatch(source, /console\./);
         assert.doesNotMatch(source, /debugLog/);

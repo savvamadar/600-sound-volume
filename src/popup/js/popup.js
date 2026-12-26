@@ -13,10 +13,13 @@
             headerTitle: "600% Sound Volume",
             headerDescription: "Boost this tab's audio up to 10×. Set it back to 100% for normal volume.",
             volumeLabel: "Volume:",
+            sliderHint: "Scroll or use the arrow keys to adjust volume in 1% steps.",
+            volumeDown: "Decrease volume by 1%",
+            volumeUp: "Increase volume by 1%",
             tabsLabel: "Tabs playing audio right now",
             noTabsLabel: "No tabs playing audio right now",
-            boostBlockedLabel: "Boost is limited on this page. Use 0-100% to control volume.",
-            boostBlockedHelp: "Firefox can block access to audio from another site. Some players also handle audio themselves.",
+            boostBlockedLabel: "This player only supports 0–100% volume.",
+            boostBlockedHelp: "A page can load audio from another site, even in a single tab. Firefox may block boosting that audio. Some players also restrict access to sound.",
             if_you_like_message: "If you like the addon we'd appreciate a 5 star rating!",
             if_you_like_before: "If you like the addon we'd appreciate a ",
             if_you_like_link_text: "5 star rating",
@@ -27,10 +30,13 @@
             headerTitle: "600% Громкость звука",
             headerDescription: "Звук на этой вкладке можно усилить до 10 раз. Чтобы вернуть обычную громкость, выберите 100%.",
             volumeLabel: "Громкость:",
+            sliderHint: "Меняйте громкость с шагом 1% колёсиком мыши или клавишами со стрелками.",
+            volumeDown: "Уменьшить громкость на 1%",
+            volumeUp: "Увеличить громкость на 1%",
             tabsLabel: "Вкладки со звуком",
             noTabsLabel: "Вкладок со звуком нет",
-            boostBlockedLabel: "На этой странице усиление ограничено. Используйте 0–100% для регулировки громкости.",
-            boostBlockedHelp: "Firefox не может усилить звук. Возможно, аудио загружается с другого сайта или его уже обрабатывает проигрыватель.",
+            boostBlockedLabel: "В этом проигрывателе доступна громкость от 0 до 100%.",
+            boostBlockedHelp: "Даже если открыта одна вкладка, страница может загружать звук с другого сайта. В этом случае Firefox может запретить усиление. Иногда доступ к звуку ограничивает сам проигрыватель.",
             if_you_like_message: "Если нравится расширение — будем благодарны за оценку в 5 звёзд!",
             if_you_like_before: "Если нравится расширение — будем благодарны за оценку в ",
             if_you_like_link_text: "5 звёзд",
@@ -115,7 +121,8 @@
         state.soundVolume = val;
         if (state.boostBlocked && val > 100) val = 100;
         var slider = document.getElementById("volume-slider");
-        if (slider) slider.value = val;
+        slider.value = val;
+        slider.setAttribute("aria-valuetext", val + "%");
         var cur = document.getElementById("volume-current");
         if (cur) cur.textContent = t("volumeLabel") + " " + val + " %";
     }
@@ -160,38 +167,44 @@
     }
 
     function listAudible() {
-        api.tabs.query({ audible: true, currentWindow: true }, function (tabs) {
-            if (api.runtime.lastError) {
-                state.audibleTabs = [];
-                renderTabs();
-                return;
+        if (!api.windows || !api.windows.getCurrent || !api.windows.update) {
+            queryAudibleTabs();
+            return;
+        }
+        api.windows.getCurrent(function (current) {
+            if (api.runtime.lastError || !current || typeof current.incognito !== "boolean") current = null;
+            queryAudibleTabs(current);
+        });
+    }
+
+    function queryAudibleTabs(current, retry) {
+        var query = { audible: true };
+        if (!current) query.currentWindow = true;
+        api.tabs.query(query, function (tabs) {
+            if (api.runtime.lastError || !Array.isArray(tabs)) tabs = [];
+            if (current) {
+                tabs = tabs.filter(function (tab) {
+                    return tab.incognito === current.incognito;
+                });
             }
-            tabs = Array.isArray(tabs) ? tabs : [];
-            if (tabs.length === 0 && state.audibleTabs.length > 0) {
-                setTimeout(function () {
-                    api.tabs.query({ audible: true, currentWindow: true }, function (retryTabs) {
-                        if (api.runtime.lastError) return;
-                        retryTabs = Array.isArray(retryTabs) ? retryTabs : [];
-                        retryTabs.sort(function (a, b) {
-                            return (a.title && b.title) ? a.title.localeCompare(b.title) : 0;
-                        });
-                        state.audibleTabs = retryTabs;
-                        renderTabs();
-                    });
-                }, 150);
+            if (!retry && !tabs.length && state.audibleTabs.length) {
+                setTimeout(function () { queryAudibleTabs(current, true); }, 150);
                 return;
             }
             tabs.sort(function (a, b) {
                 return (a.title && b.title) ? a.title.localeCompare(b.title) : 0;
             });
             state.audibleTabs = tabs;
-            renderTabs();
+            renderTabs(current);
         });
     }
 
     function setBoostBlocked(blocked) {
         if (state.boostBlocked === blocked) return;
         state.boostBlocked = blocked;
+        var max = blocked ? 100 : MAX_VOLUME_PERCENT;
+        document.getElementById("volume-slider").max = max;
+        document.getElementById("volume-max").textContent = max + " %";
         setSoundVolume(state.soundVolume);
         renderBoostMsg();
     }
@@ -236,11 +249,11 @@
     function audibleTabsSignature(tabs) {
         if (!tabs || !tabs.length) return "";
         return JSON.stringify(tabs.map(function (tab) {
-            return { id: tab.id, title: tab.title || "", favIconUrl: tab.favIconUrl || "" };
+            return { id: tab.id, windowId: tab.windowId, title: tab.title || "", favIconUrl: tab.favIconUrl || "" };
         }));
     }
 
-    function renderTabs() {
+    function renderTabs(current) {
         var list = document.getElementById("tabs-list");
         var title = document.getElementById("tabs-title");
         if (!list || !title) return;
@@ -259,8 +272,19 @@
             a.className = "tab";
             a.onclick = function (e) {
                 e.preventDefault();
-                api.tabs.update(tab.id, { active: true }, function () {
-                    refreshPopupState();
+                api.tabs.update(tab.id, { active: true }, function (updated) {
+                    if (api.runtime.lastError) {
+                        listAudible();
+                        return;
+                    }
+                    var windowId = updated && updated.windowId !== undefined ? updated.windowId : tab.windowId;
+                    if (current && windowId !== undefined && windowId !== current.id) {
+                        api.windows.update(windowId, { focused: true }, function () {
+                            if (api.runtime.lastError) listAudible();
+                        });
+                    } else {
+                        refreshPopupState();
+                    }
                 });
             };
             var icon = document.createElement("div");
@@ -419,9 +443,30 @@
         setDarkMode(false);
 
         var slider = document.getElementById("volume-slider");
+        slider.title = t("sliderHint");
+        slider.setAttribute("aria-label", t("volumeLabel"));
         slider.addEventListener("input", function () {
             applyVolumeFromControls(slider.value, true);
         });
+
+        function stepVolume(delta) {
+            var next = Number(slider.value) + delta;
+            if (next < 0 || next > (state.boostBlocked ? 100 : MAX_VOLUME_PERCENT)) return;
+            applyVolumeFromControls(next, true);
+        }
+
+        slider.addEventListener("wheel", function (event) {
+            if (event.ctrlKey || event.metaKey || !event.deltaY) return;
+            event.preventDefault();
+            stepVolume(event.deltaY < 0 ? 1 : -1);
+        }, { passive: false });
+
+        var down = document.getElementById("volume-down");
+        var up = document.getElementById("volume-up");
+        down.setAttribute("aria-label", t("volumeDown"));
+        up.setAttribute("aria-label", t("volumeUp"));
+        down.onclick = function () { stepVolume(-1); };
+        up.onclick = function () { stepVolume(1); };
 
         document.getElementById("btn-mute").onclick = function () {
             applyVolumeFromControls(0, false);

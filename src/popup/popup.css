@@ -169,7 +169,7 @@ table {
     margin-top: 0.5em
 }
 
-.volume-slider button {
+.volume-slider button, .volume-info button {
     border: 1px solid var(--border);
     border-radius: 999px;
     background-color: var(--surface);
@@ -177,12 +177,15 @@ table {
     cursor: pointer;
     font-weight: 700;
     padding: 0.45em 0.75em;
-    margin-right: 0.35em;
-    margin-bottom: 0.5em;
     transition: background-color .2s, border-color .2s, color .2s
 }
 
-.volume-slider button:hover {
+.volume-slider button {
+    margin-right: 0.35em;
+    margin-bottom: 0.5em
+}
+
+.volume-slider button:hover, .volume-info button:hover {
     border-color: var(--accent);
     color: var(--accent)
 }
@@ -231,17 +234,27 @@ table {
     display: -webkit-box;
     display: -ms-flexbox;
     display: flex;
+    align-items: center;
     text-align: center;
     white-space: nowrap
 }
 
 .volume-info__volume-max, .volume-info__volume-min {
+    flex-basis: 4em;
     color: var(--muted)
+}
+
+.volume-info__volume-min {
+    text-align: left
+}
+
+.volume-info__volume-max {
+    text-align: right
 }
 
 .volume-info__volume-current {
     font-weight: 700;
-    width: 100%
+    flex: 1
 }
 
 .volume-info__volume-current-value {
@@ -393,6 +406,10 @@ body {
 
     button, .tab {
         min-height: 44px
+    }
+
+    .volume-info button {
+        min-width: 44px
     }
 
     .volume-slider__slider {

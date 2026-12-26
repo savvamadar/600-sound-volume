@@ -14,7 +14,7 @@ function _browser() {
 }
 
 function hostToIgnore(url) {
-    if (!url) return false;
+    if (!url || typeof url !== 'string') return false;
     for (let i = 0; i < HOSTS_TO_IGNORE.length; i++) {
         if (url.indexOf(HOSTS_TO_IGNORE[i]) > -1) return true;
     }
@@ -38,13 +38,26 @@ function getOrigin(url) {
     } catch (e) { return ''; }
 }
 
-function isCrossOriginNoCors(el) {
-    var src = el.currentSrc || el.src;
-    if (!src || src.substring(0, 5) === 'blob:' || src.substring(0, 5) === 'data:') return false;
+function mediaSource(el) {
+    return el.srcObject || el.currentSrc || el.src;
+}
+
+function needsNativeVolume(el, src) {
+    if (el.mediaKeys) return true;
+    if (!src || typeof src !== 'string' || src.startsWith('blob:') || src.startsWith('data:')) return false;
     if (el.crossOrigin === 'anonymous' || el.crossOrigin === 'use-credentials') return false;
     var pageOrigin = getOrigin(location.href);
     var mediaOrigin = getOrigin(src);
-    return mediaOrigin && mediaOrigin !== pageOrigin;
+    if (mediaOrigin && mediaOrigin !== pageOrigin) return true;
+
+    // currentSrc keeps the original URL when a media request redirects to another site.
+    var entries = window.performance.getEntriesByName(src, 'resource');
+    for (var i = entries.length - 1; i >= 0; i--) {
+        var entry = entries[i];
+        if (entry.initiatorType !== 'audio' && entry.initiatorType !== 'video') continue;
+        return entry.redirectEnd > entry.redirectStart && entry.nextHopProtocol === '';
+    }
+    return false;
 }
 
 function applyNativeVolume(target, multiplier, monitoring) {
@@ -236,7 +249,7 @@ function applyMediaVolume(target, multiplier, monitoring) {
         return;
     }
 
-    var src = target.currentSrc || target.src;
+    var src = mediaSource(target);
     if (!src || hostToIgnore(src) || !isActiveMedia(target)) {
         setGraphGain(target, 0);
         return;
@@ -249,10 +262,13 @@ function applyMediaVolume(target, multiplier, monitoring) {
     }
     adoptLegacyFallbackGraph(target);
     var useGraph = target.audiocontext || multiplier !== 1;
-    if (useGraph && !isCrossOriginNoCors(target) && ensureAudioContext(target, src)) {
+    if (useGraph && !needsNativeVolume(target, src) && ensureAudioContext(target, src)) {
         setGraphGain(target, multiplier);
         if (target.__svNativeVolume) applyNativeVolume(target, 1);
     } else {
+        if (target.__svGraphConnected === false && reconnectMediaGraph(target)) {
+            resumeAudioContext(target);
+        }
         setGraphGain(target, 1);
         applyNativeVolume(target, multiplier, monitoring && !newSource);
     }
@@ -291,9 +307,9 @@ function checkBoostAvailability() {
     var blocked = false;
     for (var i = 0; i < media.length; i++) {
         var el = media[i];
-        var src = el.currentSrc || el.src;
+        var src = mediaSource(el);
         if (!src || hostToIgnore(src) || !isActiveMedia(el)) continue;
-        if (!isCrossOriginNoCors(el) && el.__svGraphFailedForKey !== src) return { blocked: false };
+        if (!needsNativeVolume(el, src) && el.__svGraphFailedForKey !== src) return { blocked: false };
         blocked = true;
     }
     return { blocked };
@@ -365,7 +381,7 @@ function resumeBoostFromUserGesture() {
         } else if (
             multiplier !== 1 &&
             !el.audiocontext &&
-            !isCrossOriginNoCors(el)
+            !needsNativeVolume(el, mediaSource(el))
         ) {
             needsGraph = true;
         }
