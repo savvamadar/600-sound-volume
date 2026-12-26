@@ -12,6 +12,10 @@
 Supports Firefox for desktop and Firefox for Android 142 or newer. On Android,
 open the extension from Firefox's **Add-ons** menu.
 
+The slider works relative to the player's volume. 100% leaves it alone,
+500% gives you 5× gain and 1000% gives you 10×. If the sound distorts,
+turn the slider down. Sites that block Web Audio are limited to 0–100%.
+
 ## Claims 
 
 The original author is 1fexd: [Original](https://github.com/1fexd/600-sound-volume/releases)

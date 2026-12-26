@@ -228,6 +228,7 @@ class FakeElement {
 }
 
 function createPopupHarness() {
+    let refresh;
     const elements = new Map();
     const runtimeMessages = [];
     const tabUpdates = [];
@@ -303,7 +304,8 @@ function createPopupHarness() {
             navigator: { language: "en-US" },
             Number,
             parseInt,
-            setInterval() {
+            setInterval(callback) {
+                refresh = callback;
                 return 1;
             },
             setTimeout(callback) {
@@ -314,7 +316,7 @@ function createPopupHarness() {
         });
     });
 
-    return { api, document, elements, runtimeMessages, tabUpdates };
+    return { api, document, elements, runtimeMessages, tabUpdates, refresh };
 }
 
 function flushAsyncWork() {
@@ -420,4 +422,103 @@ test("popup starts without windows and mute uses extension audio, not tabs.updat
         "tabs.update muted is unavailable on Firefox for Android"
     );
     assert.doesNotMatch(popupScriptSource, /\bmuted\s*:/);
+});
+
+test("a late volume check can't undo a slider change", () => {
+    const { api, elements, refresh } = createPopupHarness();
+    const slider = elements.get("volume-slider");
+    const reads = [];
+    let finishWrite;
+    api.runtime.sendMessage = (message, respond) => {
+        if (message.action === "getVolumeForTab") return reads.push(respond);
+        assert.equal(message.data.soundVolume, 1000);
+        finishWrite = respond;
+    };
+    refresh();
+
+    const query = api.tabs.query;
+    let finishQuery;
+    api.tabs.query = (_, respond) => { finishQuery = respond; };
+    slider.value = "1000";
+    slider.oninput();
+    reads.shift()({ soundVolume: 100 });
+    finishQuery([{ id: 41 }]);
+    api.tabs.query = query;
+    assert.equal(Number(slider.value), 1000);
+
+    refresh();
+    assert.equal(reads.length, 0);
+    finishWrite();
+    refresh();
+    reads.shift()({ soundVolume: 800 });
+    assert.equal(Number(slider.value), 800);
+});
+
+test("a temporary boost limit preserves the tab volume and preset", () => {
+    const { api, elements, refresh } = createPopupHarness();
+    const slider = elements.get("volume-slider");
+    const volumes = [];
+    api.runtime.sendMessage = (message, respond) => {
+        if (message.action === "setVolumeForTab") volumes.push(message.data.soundVolume);
+        respond({ soundVolume: volumes.at(-1) });
+    };
+    slider.value = "1000";
+    slider.oninput();
+
+    let blocked = true;
+    api.tabs.sendMessage = (tabId, message, respond) => respond({ blocked });
+    refresh();
+    assert.equal(Number(slider.value), 100);
+    assert.equal(elements.get("boost-msg").style.display, "block");
+    blocked = false;
+    refresh();
+    assert.equal(Number(slider.value), 1000);
+    assert.equal(elements.get("boost-msg").style.display, "none");
+
+    elements.get("btn-100").onclick();
+    elements.get("btn-saved-preset").onclick();
+    assert.deepEqual(volumes, [1000, 100, 1000]);
+});
+
+test("switching tabs ignores volume and boost checks from the previous tab", () => {
+    const { api, elements, refresh, runtimeMessages } = createPopupHarness();
+    const slider = elements.get("volume-slider");
+    const reads = [];
+    const checks = [];
+    const sendMessage = api.runtime.sendMessage;
+    api.runtime.sendMessage = (message, respond) => {
+        if (message.action === "getVolumeForTab") return reads.push(respond);
+        return sendMessage(message, respond);
+    };
+    api.tabs.sendMessage = (tabId, message, respond) => checks.push(respond);
+    refresh();
+    api.tabs.onActivated.emit();
+    checks[1]({ blocked: false });
+    reads[1]({ soundVolume: 800 });
+    checks[0]({ blocked: true });
+    reads[0]({ soundVolume: 100 });
+    assert.equal(Number(slider.value), 800);
+    slider.value = "1000";
+    slider.oninput();
+    assert.equal(runtimeMessages.at(-1).data.soundVolume, 1000);
+});
+
+test("the popup retries a missing content script once per refresh", () => {
+    const { api, refresh } = createPopupHarness();
+    const injections = [];
+    let checks = 0;
+    api.tabs.executeScript = (tabId, details, done) => injections.push(done);
+    api.tabs.sendMessage = (tabId, message, respond) => {
+        checks++;
+        api.runtime.lastError = { message: "Receiving end does not exist" };
+        respond();
+        api.runtime.lastError = null;
+    };
+    refresh();
+    refresh();
+    injections.shift()();
+    assert.equal(checks, 2, "the older injection finished too late to retry");
+    injections.shift()();
+    assert.equal(checks, 3);
+    assert.equal(injections.length, 0);
 });

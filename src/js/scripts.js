@@ -21,12 +21,6 @@ function hostToIgnore(url) {
     return false;
 }
 
-function clampUnit(value) {
-    var n = Number(value);
-    if (!Number.isFinite(n)) return 1;
-    return Math.max(0, Math.min(1, n));
-}
-
 function normalizeSoundVolume(value) {
     var n = Number(value);
     return Number.isFinite(n) ? Math.max(0, Math.min(MAX_VOLUME_PERCENT, n)) : 100;
@@ -34,53 +28,6 @@ function normalizeSoundVolume(value) {
 
 function getAddonMultiplier() {
     return normalizeSoundVolume(window.localSoundVolume) / 100;
-}
-
-function beginInternalMediaUpdate(el) {
-    el.__svInternalUpdateCount = (el.__svInternalUpdateCount || 0) + 1;
-    el.__svInternalUpdateUntil = Date.now() + 750;
-}
-
-function endInternalMediaUpdate(el) {
-    setTimeout(function() {
-        if (el.__svInternalUpdateCount > 0) el.__svInternalUpdateCount--;
-    }, 0);
-}
-
-function isInternalMediaUpdate(el) {
-    return !!el.__svInternalUpdateCount || Date.now() < (el.__svInternalUpdateUntil || 0);
-}
-
-function rememberBaseState(el) {
-    if (!el) return;
-    if (isInternalMediaUpdate(el)) return;
-    el.__svBaseVolume = clampUnit(el.volume);
-    el.__svBaseMuted = !!el.muted;
-}
-
-function ensureBaseState(el) {
-    if (typeof el.__svBaseVolume !== 'number' || !Number.isFinite(el.__svBaseVolume)) {
-        el.__svBaseVolume = clampUnit(el.volume);
-    }
-    if (typeof el.__svBaseMuted !== 'boolean') {
-        el.__svBaseMuted = !!el.muted;
-    }
-}
-
-function applyNativeState(el, volume, muted) {
-    var nextVolume = clampUnit(volume);
-    var nextMuted = !!muted;
-    beginInternalMediaUpdate(el);
-    try {
-        if (el.volume !== nextVolume) el.volume = nextVolume;
-        if (el.muted !== nextMuted) el.muted = nextMuted;
-    } catch (e) {}
-    endInternalMediaUpdate(el);
-}
-
-function restoreBaseState(el) {
-    ensureBaseState(el);
-    applyNativeState(el, el.__svBaseVolume, el.__svBaseMuted);
 }
 
 function getOrigin(url) {
@@ -92,27 +39,37 @@ function getOrigin(url) {
 }
 
 function isCrossOriginNoCors(el) {
-    var src = el.src || el.currentSrc;
+    var src = el.currentSrc || el.src;
     if (!src || src.substring(0, 5) === 'blob:' || src.substring(0, 5) === 'data:') return false;
+    if (el.crossOrigin === 'anonymous' || el.crossOrigin === 'use-credentials') return false;
     var pageOrigin = getOrigin(location.href);
     var mediaOrigin = getOrigin(src);
-    return mediaOrigin && mediaOrigin !== pageOrigin && el.crossOrigin !== 'anonymous';
+    return mediaOrigin && mediaOrigin !== pageOrigin;
 }
 
-function refreshMediaKey(el, src) {
-    var key = src || el.currentSrc || el.src || '';
-    if (el.__svMediaKey === key) return;
-    el.__svMediaKey = key;
-    el.__svGraphFailedForKey = null;
-}
+function applyNativeVolume(target, multiplier, monitoring) {
+    var previous = target.__svNativeVolume;
+    multiplier = Math.min(1, multiplier);
+    if (multiplier === 1 && !previous) return;
+    if (monitoring && previous && previous.multiplier === multiplier) return;
 
-function applyDirectMultiplier(target) {
-    ensureBaseState(target);
-    var multiplier = Math.min(1, getAddonMultiplier());
-    var volume = Math.min(1, target.__svBaseVolume * multiplier);
-    var muted = target.__svBaseMuted || multiplier === 0 || target.__svBaseVolume === 0;
-    applyNativeState(target, volume, muted);
-    setGraphGain(target, 1);
+    var base = previous && previous.applied === target.volume ? previous.base : target.volume;
+    var volume = base * multiplier;
+    var mutedByAddon = previous && previous.mutedByAddon && target.muted;
+    try {
+        if (multiplier === 0 && !target.muted) {
+            target.muted = true;
+            mutedByAddon = true;
+        }
+        if (target.volume !== volume) target.volume = volume;
+        if (multiplier > 0 && mutedByAddon) {
+            target.muted = false;
+            mutedByAddon = false;
+        }
+        target.__svNativeVolume = multiplier === 1 ? null : {
+            multiplier, base, applied: target.volume, mutedByAddon
+        };
+    } catch (e) {}
 }
 
 function isActiveMedia(target) {
@@ -148,7 +105,9 @@ function setGraphGain(target, value) {
     if (!target || !target.creategain || !target.creategain.gain) return;
     var gain = Number(value);
     if (!Number.isFinite(gain)) gain = 1;
-    target.creategain.gain.value = Math.max(0, Math.min(MAX_VOLUME_PERCENT / 100, gain));
+    gain = Math.max(0, Math.min(MAX_VOLUME_PERCENT / 100, gain));
+    var param = target.creategain.gain;
+    if (param.value !== Math.fround(gain)) param.value = gain;
 }
 
 function adoptLegacyFallbackGraph(target) {
@@ -202,7 +161,6 @@ function resumeAudioContext(target) {
 }
 
 function ensureAudioContext(target, src) {
-    adoptLegacyFallbackGraph(target);
     if (target.audiocontext && target.creategain && target.source) {
         if (target.audiocontext.state === 'closed') {
             target.audiocontext = null;
@@ -216,8 +174,7 @@ function ensureAudioContext(target, src) {
         }
     }
 
-    var mediaKey = src || target.currentSrc || target.src || "";
-    if (target.__svGraphFailedForKey === mediaKey) return false;
+    if (target.__svGraphFailedForKey === src) return false;
 
     // Never leave a half-created graph published on the media element.
     if (target.audiocontext || target.creategain || target.source) {
@@ -238,27 +195,13 @@ function ensureAudioContext(target, src) {
         target.__svGraphConnected = false;
     }
 
-    ensureBaseState(target);
-    if (target.crossOrigin !== 'anonymous') {
-        restoreBaseState(target);
-        target.setAttribute('crossorigin', 'anonymous');
-        target.crossOrigin = 'anonymous';
-        if (src && src.indexOf('https://') === -1 && location.href && location.href.indexOf('https://') === 0) {
-            src = src.replace('http://', 'https://');
-        }
-        if (src.substring(0, 5) !== "blob:") {
-            var wasPlaying = !target.paused;
-            target.src = src + '';
-            if (wasPlaying) target.play();
-        }
-    }
-
     var audioContext = null;
     var gainNode = null;
     var sourceNode = null;
     try {
         audioContext = new (window.AudioContext || window.webkitAudioContext)();
         gainNode = audioContext.createGain();
+        gainNode.gain.value = 0;
         sourceNode = audioContext.createMediaElementSource(target);
         sourceNode.connect(gainNode);
         gainNode.connect(audioContext.destination);
@@ -282,118 +225,50 @@ function ensureAudioContext(target, src) {
                 }
             }
         } catch (closeError) {}
-        target.__svGraphFailedForKey = mediaKey;
+        target.__svGraphFailedForKey = src;
         return false;
     }
 }
 
-function changeSoundVolume(doc) {
+function applyMediaVolume(target, multiplier, monitoring) {
+    if (!isMediaAttached(target)) {
+        disconnectMediaGraph(target);
+        return;
+    }
+
+    var src = target.currentSrc || target.src;
+    if (!src || hostToIgnore(src) || !isActiveMedia(target)) {
+        setGraphGain(target, 0);
+        return;
+    }
+
+    var newSource = target.__svMediaKey !== src;
+    if (newSource) {
+        target.__svMediaKey = src;
+        target.__svGraphFailedForKey = null;
+    }
+    adoptLegacyFallbackGraph(target);
+    var useGraph = target.audiocontext || multiplier !== 1;
+    if (useGraph && !isCrossOriginNoCors(target) && ensureAudioContext(target, src)) {
+        setGraphGain(target, multiplier);
+        if (target.__svNativeVolume) applyNativeVolume(target, 1);
+    } else {
+        setGraphGain(target, 1);
+        applyNativeVolume(target, multiplier, monitoring && !newSource);
+    }
+}
+
+function changeSoundVolume(doc, monitoring) {
     var media = getKnownMediaElements(doc);
     var multiplier = getAddonMultiplier();
     for (var i = 0; i < media.length; i++) {
-        var target = media[i];
-
-        if (!isMediaAttached(target)) {
-            disconnectMediaGraph(target);
-            continue;
-        }
-
-        var src = target.src || target.currentSrc;
-        if (!src || hostToIgnore(src)) continue;
-        refreshMediaKey(target, src);
-        ensureBaseState(target);
-
-        if (!isActiveMedia(target)) {
-            setGraphGain(target, 0);
-            continue;
-        }
-
-        if (isCrossOriginNoCors(target)) {
-            applyDirectMultiplier(target);
-            continue;
-        }
-
-        if (multiplier <= 1 && !target.audiocontext) {
-            applyDirectMultiplier(target);
-            continue;
-        }
-
-        if (!ensureAudioContext(target, src)) {
-            if (multiplier <= 1) {
-                applyDirectMultiplier(target);
-            } else {
-                restoreBaseState(target);
-                setGraphGain(target, 1);
-            }
-            continue;
-        }
-
-        setGraphGain(target, multiplier);
+        applyMediaVolume(media[i], multiplier, monitoring);
     }
-    pruneObservedMediaElements();
-}
-
-function getGraphGain(el) {
-    try {
-        return el.creategain && el.creategain.gain ? el.creategain.gain.value : null;
-    } catch (e) {
-        return null;
-    }
-}
-
-function reconcileMediaState() {
-    var media = getKnownMediaElements(document);
-    var multiplier = getAddonMultiplier();
-    var needsApply = false;
-
-    for (var i = 0; i < media.length; i++) {
-        var el = media[i];
-        adoptLegacyFallbackGraph(el);
-        var hasGraph = !!(el.audiocontext && el.creategain && el.source);
-
-        if (!isMediaAttached(el)) {
-            if (hasGraph) disconnectMediaGraph(el);
-            continue;
-        }
-
-        var src = el.currentSrc || el.src;
-        if (!src || hostToIgnore(src)) {
-            if (hasGraph) setGraphGain(el, 0);
-            continue;
-        }
-
-        if (!isActiveMedia(el)) {
-            setGraphGain(el, 0);
-            continue;
-        }
-
-        if (hasGraph && el.__svGraphConnected === false) {
-            needsApply = true;
-            continue;
-        }
-
-        if (hasGraph) {
-            if (Math.abs((getGraphGain(el) || 0) - multiplier) > 0.001) {
-                setGraphGain(el, multiplier);
-            }
-            if (el.audiocontext.state === "suspended") resumeAudioContext(el);
-            continue;
-        }
-
-        if (
-            multiplier > 1 &&
-            !isCrossOriginNoCors(el) &&
-            el.__svGraphFailedForKey !== src
-        ) {
-            needsApply = true;
-        }
-    }
-
-    if (needsApply) scheduleApply();
     pruneObservedMediaElements();
 }
 
 var scheduleApplyTimer = null;
+var receivedVolumeCommand = false;
 
 function scheduleApply() {
     if (scheduleApplyTimer) clearTimeout(scheduleApplyTimer);
@@ -404,6 +279,7 @@ function scheduleApply() {
 }
 
 function applyVolume(vol) {
+    receivedVolumeCommand = true;
     window.localSoundVolume = normalizeSoundVolume(vol);
     if (scheduleApplyTimer) clearTimeout(scheduleApplyTimer);
     scheduleApplyTimer = null;
@@ -411,15 +287,16 @@ function applyVolume(vol) {
 }
 
 function checkBoostAvailability() {
-    try {
-        var media = document.querySelectorAll('video, audio');
-        for (var i = 0; i < media.length; i++) {
-            if (isCrossOriginNoCors(media[i])) return { blocked: true };
-        }
-        return { blocked: false };
-    } catch (e) {
-        return { blocked: false };
+    var media = document.querySelectorAll('video, audio');
+    var blocked = false;
+    for (var i = 0; i < media.length; i++) {
+        var el = media[i];
+        var src = el.currentSrc || el.src;
+        if (!src || hostToIgnore(src) || !isActiveMedia(el)) continue;
+        if (!isCrossOriginNoCors(el) && el.__svGraphFailedForKey !== src) return { blocked: false };
+        blocked = true;
     }
+    return { blocked };
 }
 
 _browser().runtime.onMessage.addListener(function(request, sender, sendResponse) {
@@ -441,14 +318,6 @@ document.addEventListener('sv-volume-set', function(e) {
     }
 });
 
-function onPageVolumeChange(el) {
-    var src = el.src || el.currentSrc;
-    if (!src || hostToIgnore(src)) return;
-    if (isInternalMediaUpdate(el)) return;
-    rememberBaseState(el);
-    scheduleApply();
-}
-
 function silenceInactiveMedia() {
     if (!isActiveMedia(this)) setGraphGain(this, 0);
 }
@@ -464,12 +333,13 @@ function observeMediaElement(el) {
     }
     el.__svObserved = true;
     el.__svDetached = false;
-    rememberBaseState(el);
     el.addEventListener('play', scheduleApply);
+    el.addEventListener('playing', function() {
+        applyMediaVolume(this, getAddonMultiplier(), true);
+    });
     el.addEventListener('pause', silenceInactiveMedia);
     el.addEventListener('ended', silenceInactiveMedia);
     el.addEventListener('emptied', silenceInactiveMedia);
-    el.addEventListener('volumechange', function() { onPageVolumeChange(this); });
     return true;
 }
 
@@ -493,7 +363,7 @@ function resumeBoostFromUserGesture() {
         if (el.audiocontext && el.audiocontext.state === "suspended") {
             resumeAudioContext(el);
         } else if (
-            multiplier > 1 &&
+            multiplier !== 1 &&
             !el.audiocontext &&
             !isCrossOriginNoCors(el)
         ) {
@@ -544,7 +414,7 @@ function loadSavedVolumeAndApply() {
                 scheduleApply();
                 return;
             }
-            if (resp && resp.soundVolume !== undefined) {
+            if (!receivedVolumeCommand && resp && resp.soundVolume !== undefined) {
                 window.localSoundVolume = normalizeSoundVolume(resp.soundVolume);
             }
             scheduleApply();
@@ -556,7 +426,9 @@ function loadSavedVolumeAndApply() {
 
 function startMediaSafetyMonitor() {
     if (window.__svMediaSafetyTimer) return;
-    window.__svMediaSafetyTimer = setInterval(reconcileMediaState, 1000);
+    window.__svMediaSafetyTimer = setInterval(function() {
+        changeSoundVolume(document, true);
+    }, 1000);
 }
 
 if (document.readyState === 'loading') {

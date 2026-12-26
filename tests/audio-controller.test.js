@@ -155,8 +155,9 @@ function createContentHarness() {
         hasFocus() {
             return true;
         },
-        createElement() {
-            return {};
+        createElement(tag) {
+            assert.equal(tag, "a");
+            return new URL("https://www.youtube.com/");
         }
     };
 
@@ -170,7 +171,7 @@ function createContentHarness() {
             this.readyState = options.readyState ?? 4;
             this.src = options.src || `blob:fixture-${mediaElements.length + 1}`;
             this.currentSrc = this.src;
-            this.crossOrigin = "anonymous";
+            this.crossOrigin = Object.hasOwn(options, "crossOrigin") ? options.crossOrigin : "anonymous";
             this.volume = options.volume ?? 1;
             this.muted = !!options.muted;
             this.currentTime = 1;
@@ -269,6 +270,13 @@ function createContentHarness() {
             return new FakeMediaElement(options);
         },
         dispatchVolume,
+        boostBlocked() {
+            let blocked;
+            runtimeListeners[0]({ action: "checkBoostAvailability" }, {}, (result) => {
+                blocked = result.blocked;
+            });
+            return blocked;
+        },
         documentListenerCount(type) {
             return (documentListeners.get(type) || []).length;
         },
@@ -286,6 +294,181 @@ function createContentHarness() {
         timers
     };
 }
+
+test("the slider scales gain from 0 to 10 without changing the player volume", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.4 });
+    harness.install();
+    harness.timers.runTimeouts();
+    assert.equal(harness.contexts.length, 0, "default playback should stay native");
+
+    const monitor = harness.timers.intervalCallbacks()[0];
+    const steps = Array.from({ length: 101 }, (_, i) => i * 10);
+    for (const percent of [50, 1000, 0, 1000, ...steps, 1500, 100]) {
+        harness.dispatchVolume(percent);
+        monitor();
+        harness.timers.runTimeouts();
+        assert.equal(player.volume, 0.4);
+        assert.equal(player.muted, false);
+        assert.equal(player.creategain.gain.value, Math.min(percent / 100, 10), `${percent}%`);
+    }
+    assert.equal(player.sourceCreateCount, 1);
+    assert.equal(player.source.connectCount, 1);
+    assert.equal(player.creategain.connectCount, 1);
+    assert.equal(harness.contexts.length, 1);
+});
+
+test("boosting respects the player's latest volume and mute settings", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.8, crossOrigin: null });
+    harness.install();
+    harness.timers.runTimeouts();
+
+    const monitor = harness.timers.intervalCallbacks()[0];
+    for (const [volume, muted] of [[0.2, true], [0.65, false], [0, false], [1, true]]) {
+        player.volume = volume;
+        player.muted = muted;
+        player.emit("volumechange");
+        harness.dispatchVolume(1000);
+        harness.timers.runTimeouts();
+        monitor();
+        assert.equal(player.volume, volume);
+        assert.equal(player.muted, muted);
+        assert.equal(player.crossOrigin, null);
+        assert.equal(player.creategain.gain.value, 10);
+    }
+});
+
+test("a late startup response can't reset the gain", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia();
+    let finishRead;
+    harness.context.chrome.runtime.sendMessage = (_, callback) => { finishRead = callback; };
+    harness.install();
+    harness.dispatchVolume(1000);
+    finishRead({ soundVolume: 100 });
+    harness.timers.runTimeouts();
+    assert.equal(player.creategain.gain.value, 10);
+});
+
+test("boost stays available while any playing video supports it", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia();
+    const preview = harness.createMedia({
+        src: "https://cdn.example.com/preview.mp4", crossOrigin: null, paused: true
+    });
+    harness.install();
+    harness.dispatchVolume(1000);
+    assert.equal(harness.boostBlocked(), false);
+    preview.paused = false;
+    assert.equal(harness.boostBlocked(), false);
+    player.paused = true;
+    assert.equal(harness.boostBlocked(), true);
+
+    player.paused = false;
+    player.src = player.currentSrc = preview.src;
+    player.crossOrigin = null;
+    harness.dispatchVolume(1000);
+    assert.equal(player.creategain.gain.value, 1);
+    harness.timers.intervalCallbacks()[0]();
+    assert.equal(player.creategain.gain.value, 1);
+    assert.equal(preview.sourceCreateCount, 0);
+});
+
+test("switching to Web Audio restores the player volume and leaves it muted", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({
+        src: "https://cdn.example.com/video.mp4", crossOrigin: null, volume: 0.8
+    });
+    harness.install();
+    harness.dispatchVolume(50);
+    assert.equal(player.volume, 0.4);
+    player.muted = true;
+    player.emit("volumechange");
+    harness.timers.runTimeouts();
+    harness.dispatchVolume(50);
+    assert.equal(player.volume, 0.4);
+
+    player.src = player.currentSrc = "blob:next";
+    player.crossOrigin = "anonymous";
+    harness.dispatchVolume(1000);
+    assert.equal(player.volume, 0.8);
+    assert.equal(player.muted, true);
+    assert.equal(player.creategain.gain.value, 10);
+});
+
+test("the fallback keeps a volume change made by the player", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.8, failSourceCreation: true });
+    harness.install();
+    harness.dispatchVolume(50);
+    assert.equal(player.volume, 0.4);
+    player.volume = 0.25;
+    player.emit("volumechange");
+    harness.dispatchVolume(1000);
+    harness.timers.runTimeouts();
+    assert.equal(player.volume, 0.25);
+    assert.equal(harness.boostBlocked(), true);
+    assert.equal(harness.contexts.length, 1);
+});
+
+test("unmuting leaves an already muted player alone", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.6, failSourceCreation: true });
+    const mutedPlayer = harness.createMedia({ volume: 0.8, muted: true, failSourceCreation: true });
+    harness.install();
+    harness.dispatchVolume(0);
+    player.volume = 0.7;
+    player.emit("volumechange");
+    harness.timers.intervalCallbacks()[0]();
+    assert.equal(player.muted, true);
+
+    harness.dispatchVolume(100);
+    assert.equal(player.muted, false);
+    assert.equal(player.volume, 0.7);
+    assert.equal(mutedPlayer.muted, true);
+    assert.equal(mutedPlayer.volume, 0.8);
+});
+
+test("the fallback unmutes when a paused player finishes loading", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ volume: 0.6, failSourceCreation: true });
+    harness.install();
+    harness.dispatchVolume(0);
+    player.paused = true;
+    harness.dispatchVolume(100);
+    player.paused = false;
+    player.readyState = 0;
+    player.emit("play");
+    harness.timers.runTimeouts();
+    player.readyState = 4;
+    harness.timers.intervalCallbacks()[0]();
+    assert.equal(player.volume, 0.6);
+    assert.equal(player.muted, false);
+});
+
+test("switching tracks reuses the gain node", () => {
+    const harness = createContentHarness();
+    const player = harness.createMedia({ crossOrigin: null });
+    harness.install();
+    harness.dispatchVolume(1000);
+    const gain = player.creategain;
+    for (const volume of [0.94, 1, 0.2, 0.94]) {
+        player.readyState = 0;
+        player.emit("emptied");
+        assert.equal(gain.gain.value, 0);
+        player.src = player.currentSrc = "blob:track-" + volume;
+        player.volume = volume;
+        player.emit("volumechange");
+        player.readyState = 4;
+        player.emit("playing");
+        assert.equal(player.creategain, gain);
+        assert.equal(gain.gain.value, 10);
+        assert.equal(player.volume, volume);
+    }
+    assert.equal(gain.connectCount, 1);
+    assert.equal(player.sourceCreateCount, 1);
+});
 
 test("detached boosted media stays silent after the safety monitor runs", () => {
     const harness = createContentHarness();
@@ -475,7 +658,7 @@ test("popup keeps an intrinsic width before Firefox sizes its viewport", () => {
 });
 
 test("release metadata is current and production sources contain no console logging", () => {
-    assert.equal(manifest.version, "1.0.14");
+    assert.equal(manifest.version, "1.0.15");
     for (const source of [contentScriptSource, backgroundScriptSource, popupScriptSource]) {
         assert.doesNotMatch(source, /console\./);
         assert.doesNotMatch(source, /debugLog/);

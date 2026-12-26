@@ -11,12 +11,12 @@
     var messages = {
         en: {
             headerTitle: "600% Sound Volume",
-            headerDescription: "Control volume of the current tab with the slider below. Switch to any tab playing audio with just one click.",
+            headerDescription: "Boost this tab's audio up to 10×. Set it back to 100% for normal volume.",
             volumeLabel: "Volume:",
             tabsLabel: "Tabs playing audio right now",
             noTabsLabel: "No tabs playing audio right now",
             boostBlockedLabel: "Boost is limited on this page. Use 0-100% to control volume.",
-            boostBlockedHelp: "The streaming source for this audio is located at a different domain/origin than the page. Browsers block Web Audio boosting in that case, so boosting above 100% is not available.",
+            boostBlockedHelp: "Firefox can block access to audio from another site. Some players also handle audio themselves.",
             if_you_like_message: "If you like the addon we'd appreciate a 5 star rating!",
             if_you_like_before: "If you like the addon we'd appreciate a ",
             if_you_like_link_text: "5 star rating",
@@ -25,12 +25,12 @@
         },
         ru: {
             headerTitle: "600% Громкость звука",
-            headerDescription: "Регулируйте громкость звука текущей вкладки ползунком. Переключайтесь на любую вкладку со звуком одним кликом.",
+            headerDescription: "Звук на этой вкладке можно усилить до 10 раз. Чтобы вернуть обычную громкость, выберите 100%.",
             volumeLabel: "Громкость:",
             tabsLabel: "Вкладки со звуком",
             noTabsLabel: "Вкладок со звуком нет",
             boostBlockedLabel: "На этой странице усиление ограничено. Используйте 0–100% для регулировки громкости.",
-            boostBlockedHelp: "Источник потокового аудио находится на другом домене/origin относительно этой страницы. В таком случае браузер блокирует усиление через Web Audio, поэтому усиление выше 100% недоступно.",
+            boostBlockedHelp: "Firefox не может усилить звук. Возможно, аудио загружается с другого сайта или его уже обрабатывает проигрыватель.",
             if_you_like_message: "Если нравится расширение — будем благодарны за оценку в 5 звёзд!",
             if_you_like_before: "Если нравится расширение — будем благодарны за оценку в ",
             if_you_like_link_text: "5 звёзд",
@@ -45,6 +45,8 @@
 
     var state = {
         soundVolume: 100,
+        volumeRevision: 0,
+        volumeWritePending: false,
         savedVolumePreset: 100,
         darkMode: false,
         audibleTabs: [],
@@ -111,6 +113,7 @@
 
     function setSoundVolume(val) {
         state.soundVolume = val;
+        if (state.boostBlocked && val > 100) val = 100;
         var slider = document.getElementById("volume-slider");
         if (slider) slider.value = val;
         var cur = document.getElementById("volume-current");
@@ -122,49 +125,37 @@
         if (state.boostBlocked && val > 100) val = 100;
         setSoundVolume(val);
         if (persistPreset) persistSavedVolumePreset(val);
-        sendToActiveTab("changeSoundVolume");
+        sendToActiveTab(val);
     }
 
-    function sendToActiveTab(action) {
+    function sendToActiveTab(volume) {
+        var revision = ++state.volumeRevision;
+        state.volumeWritePending = true;
         api.tabs.query({ currentWindow: true, active: true }, function (tabs) {
+            if (revision !== state.volumeRevision) return;
             if (!tabs || !tabs.length || !tabs[0] || tabs[0].id === undefined) {
+                state.volumeWritePending = false;
                 return;
             }
-            var tabId = tabs[0].id;
-            if (action !== "changeSoundVolume") return;
-            syncVolumeForTab(tabId, state.soundVolume, tabs[0].url);
-        });
-    }
-
-    function syncVolumeForTab(tabId, vol, url) {
-        api.runtime.sendMessage({ action: "setVolumeForTab", data: {
-            tabId: tabId,
-            soundVolume: Number(vol),
-            url: url || ""
-        } }, function () {
-            void api.runtime.lastError;
-        });
-    }
-
-    function updateSoundVolume() {
-        api.tabs.query({ currentWindow: true, active: true }, function (tabs) {
-            if (!tabs || !tabs.length || !tabs[0] || tabs[0].id === undefined) {
-                setSoundVolume(100);
-                return;
-            }
-            var tabId = tabs[0].id;
-            api.runtime.sendMessage({ action: "getVolumeForTab", data: {
-                tabId: tabId,
+            api.runtime.sendMessage({ action: "setVolumeForTab", data: {
+                tabId: tabs[0].id,
+                soundVolume: volume,
                 url: tabs[0].url || ""
-            } }, function (resp) {
-                if (api.runtime.lastError) {
-                    setSoundVolume(100);
-                    return;
-                }
-                var vol = resp && resp.soundVolume >= 0 ? resp.soundVolume : 100;
-                if (state.boostBlocked && vol > 100) vol = 100;
-                setSoundVolume(vol);
+            } }, function () {
+                void api.runtime.lastError;
+                if (revision === state.volumeRevision) state.volumeWritePending = false;
             });
+        });
+    }
+
+    function updateSoundVolume(tab, revision) {
+        api.runtime.sendMessage({ action: "getVolumeForTab", data: {
+            tabId: tab.id,
+            url: tab.url || ""
+        } }, function (resp) {
+            var error = api.runtime.lastError;
+            if (revision !== state.volumeRevision) return;
+            setSoundVolume(!error && resp && resp.soundVolume >= 0 ? resp.soundVolume : 100);
         });
     }
 
@@ -198,42 +189,46 @@
         });
     }
 
-    function checkBoostAvailability(tabId) {
+    function setBoostBlocked(blocked) {
+        if (state.boostBlocked === blocked) return;
+        state.boostBlocked = blocked;
+        setSoundVolume(state.soundVolume);
+        renderBoostMsg();
+    }
+
+    function checkBoostAvailability(tabId, revision, allowRetry) {
         api.tabs.sendMessage(tabId, { action: "checkBoostAvailability" }, function (resp) {
-            if (api.runtime.lastError) {
-                if (/Receiving end does not exist/i.test(api.runtime.lastError.message || "") && api.tabs && api.tabs.executeScript) {
-                    api.tabs.executeScript(tabId, { file: "/js/scripts.js", allFrames: true }, function () {
-                        if (api.runtime.lastError) {
-                            state.boostBlocked = false;
-                            renderBoostMsg();
-                            return;
-                        }
-                        checkBoostAvailability(tabId);
-                    });
-                    return;
-                }
-                state.boostBlocked = false;
-                renderBoostMsg();
+            var error = api.runtime.lastError;
+            if (revision !== state.volumeRevision) return;
+            if (!error) {
+                setBoostBlocked(!!(resp && resp.blocked));
                 return;
             }
-            state.boostBlocked = resp && resp.blocked;
-            if (state.boostBlocked && state.soundVolume > 100) {
-                setSoundVolume(100);
-                sendToActiveTab("changeSoundVolume");
+            if (!allowRetry || !api.tabs.executeScript || !/Receiving end does not exist/i.test(error.message)) {
+                setBoostBlocked(false);
+                return;
             }
-            renderBoostMsg();
+            api.tabs.executeScript(tabId, { file: "/js/scripts.js", allFrames: true }, function () {
+                var injectionError = api.runtime.lastError;
+                if (revision !== state.volumeRevision) return;
+                if (injectionError) setBoostBlocked(false);
+                else checkBoostAvailability(tabId, revision, false);
+            });
         });
     }
 
     function refreshPopupState() {
-        updateSoundVolume();
         listAudible();
+        if (state.volumeWritePending) return;
+        var revision = ++state.volumeRevision;
         api.tabs.query({ currentWindow: true, active: true }, function (tabs) {
+            if (revision !== state.volumeRevision) return;
             if (tabs && tabs.length > 0 && tabs[0] && tabs[0].id !== undefined) {
-                checkBoostAvailability(tabs[0].id);
+                updateSoundVolume(tabs[0], revision);
+                checkBoostAvailability(tabs[0].id, revision, true);
             } else {
-                state.boostBlocked = false;
-                renderBoostMsg();
+                setSoundVolume(100);
+                setBoostBlocked(false);
             }
         });
     }
